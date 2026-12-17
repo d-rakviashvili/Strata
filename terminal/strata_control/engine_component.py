@@ -1287,6 +1287,46 @@ def wrong_make_notice(built: str, archs: tuple[str, ...], here: str) -> str:
     return f"This Strata is for {built_for} cards. Your PC has an {make} card: download the {make} version from {RELEASES_URL}"
 
 
+_CHECKOUT_M40 = Path(__file__).resolve().parents[2] / "build-maxwell-native"
+_CHECKOUT_M40_Q4 = _CHECKOUT_M40.with_name("build-maxwell-q4")
+_CHECKOUT_ENV = "STRATA_CHECKOUT_M40"
+
+
+def enable_checkout_maxwell() -> None:
+    """Select this checkout's build for the source CLI and its children only. Never change a user's component pins."""
+    if (os.name == "nt" and not os.environ.get(ENV_DIR) and (_CHECKOUT_M40.parent / "build-m40.bat").is_file()
+            and (_CHECKOUT_M40 / MANIFEST).is_file() and set(cuda_archs_present()) == {"sm_52"}
+            and detect_backend()[0] == "cuda"):
+        os.environ[_CHECKOUT_ENV] = "1"
+        toolkit = os.environ.get("CUDA_PATH_V12_8")
+        if toolkit:
+            os.environ["PATH"] = str(Path(toolkit) / "bin") + os.pathsep + os.environ.get("PATH", "")
+
+
+def checkout_maxwell_enabled() -> bool:
+    return os.environ.get(_CHECKOUT_ENV) == "1" and not os.environ.get(ENV_DIR)
+
+
+def checkout_maxwell_folder(base: Path, component_id: str) -> Path | None:
+    """The source CLI can use two separate geometries, never a package from another component root."""
+    if checkout_maxwell_enabled():
+        if component_id == COMPONENT_ID and base == components_dir():
+            return _CHECKOUT_M40
+        if component_id == "strata-q4-lite":
+            from strata_control import shape_engine
+            if base == shape_engine.root("q4_lite"):
+                return _CHECKOUT_M40_Q4
+    return None
+
+
+def read_maxwell(folder: Path, component_id: str) -> EngineComponent:
+    candidate = read_manifest(folder, component_id)
+    if not (candidate.local and candidate.entrypoint == "strata.exe" and candidate.backend == "cuda"
+            and candidate.platform == "windows-x86_64" and candidate.archs == ("sm_52",)):
+        raise ComponentProblem("expected a local Windows CUDA sm_52 build")
+    return candidate
+
+
 def resolve(root: Path | None = None, *, backend: str | None = None, target: str | None = None,
             full: bool = False, runtime: str | None = None, component_id: str = COMPONENT_ID, cuda_devices=None) -> EngineComponent:
     """The engine to start on this machine, or `EngineMissing` / `EngineIntegrityError`. Never downloads, never creates
@@ -1296,6 +1336,16 @@ def resolve(root: Path | None = None, *, backend: str | None = None, target: str
     base = root or components_dir()
     target = target or host_platform()
     found, problems = scan(base, component_id)
+    checkout = None
+    folder = checkout_maxwell_folder(base, component_id)
+    if (folder and target == "windows-x86_64" and (not backend or split_backend(backend)[0] == "cuda")
+            and set(narrow_archs(cuda_archs_present(), cuda_devices)) == {"sm_52"}):
+        # Keep this outside scan(): update and remove must never manage files in the source build directory.
+        try:
+            checkout = read_maxwell(folder, component_id)
+            found.append(checkout)
+        except ComponentProblem as exc:
+            problems.append({"folder": str(folder), "problem": str(exc)})
     if not found and not problems:
         raise EngineMissing("the component folder holds no engine package", base)
     wanted = split_backend(backend)[0] or None if backend else backend     # "amd" / "hip-rx6000" name the hip family
@@ -1376,6 +1426,8 @@ def resolve(root: Path | None = None, *, backend: str | None = None, target: str
         pin = pinned_folder(base)
         if pin:                                   # a manual rollback: the pinned package wins while it is usable
             picked = next((item for item in usable if item.root.name == pin), None)
+        if picked is None and checkout in usable:
+            picked = checkout  # the source CLI chose this build, after the same checks as any other component
         if picked is None:
             # (#5114) a local build is only ever the chosen engine (the pin above), never picked by itself
             chosen_only = [item for item in usable if item.local]
@@ -1502,6 +1554,8 @@ def status(root: Path | None = None, *, backend: str | None = None, full: bool =
     try:
         chosen = resolve(base, backend=backend, full=full)
         report["engine"] = chosen.to_dict()
+        if chosen.root == _CHECKOUT_M40:
+            report["installed"].append(report["engine"])
         report["usable"] = True
     except EngineMissing as exc:
         report["notice"] = getattr(exc, "driver_notice", None) or getattr(exc, "plain_notice", None) or str(exc)

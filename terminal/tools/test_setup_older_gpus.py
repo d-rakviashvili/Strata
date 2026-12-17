@@ -77,6 +77,7 @@ class OptIn(unittest.TestCase):
     def tearDown(self):
         self.env.stop()
 
+    @mock.patch.object(setup, "maxwell_build", lambda: None)
     def test_reasons(self):
         rtx = card(0, "RTX 3090", 24.0, "86")
         v100 = {**V100, "index": 1}
@@ -105,6 +106,56 @@ class OptIn(unittest.TestCase):
         with mock.patch.dict(os.environ, {"STRATA_EXPERIMENTAL_SM60": "1"}):
             self.assertEqual(setup.old_gpus_opt_in([rtx, v100]), "STRATA_EXPERIMENTAL_SM60=1")
 
+    def test_maxwell_needs_a_matching_local_binary(self):
+        m40 = card(0, "Tesla M40", 22.5, "52", "572.83")
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(setup, "ROOT", Path(tmp)), \
+                mock.patch.object(setup, "WIN", True), mock.patch.object(setup, "CONTROL", False), \
+                mock.patch.object(setup, "source_version", lambda: "1.2.3"):
+            eng = Path(tmp) / "build-maxwell-native"
+            eng.mkdir()
+            stamp = eng / "BUILD.json"
+            meta = dict(version="1.2.3", source="local", toolkit=12, archs=[52], lib_dirs=["<cuda>"])
+            stamp.write_text(json.dumps(meta))
+            self.assertIsNotNone(setup.gpu_problem(m40))
+            (eng / setup.EXE).touch()
+            for wrong in (dict(archs=[60]), dict(source="release"), dict(version="0"), dict(toolkit=13)):
+                stamp.write_text(json.dumps({**meta, **wrong}))
+                self.assertIsNotNone(setup.gpu_problem(m40))
+            stamp.write_text(json.dumps(meta))
+            self.assertIsNone(setup.gpu_problem(m40))
+            self.assertIsNotNone(setup.gpu_problem({**m40, "arch": "50"}))
+            self.assertEqual(setup.local_build_archs([86], [m40]), [86])
+            cfg = {"exe": str(eng / setup.EXE), "cuda": 12}
+            with mock.patch.object(setup, "engine_runs_on", side_effect=AssertionError):
+                self.assertIs(setup.ensure_engine_for([m40], None, cfg, True), cfg)
+            with mock.patch.object(setup, "CONTROL", True):
+                self.assertIsNotNone(setup.gpu_problem(m40))
+
+    def test_qwen4_requires_its_own_maxwell_geometry(self):
+        gpu = card(0, "Tesla M40", 11.175, "52", "572.83")
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(setup, "ROOT", Path(tmp)), \
+                mock.patch.object(setup, "WIN", True), mock.patch.object(setup, "CONTROL", False), \
+                mock.patch.object(setup, "source_version", lambda: "1.2.3"), mock.patch.dict(setup.SHAPE_ENGINE, {}, clear=True):
+            eng = Path(tmp) / "build-maxwell-q4"
+            eng.mkdir()
+            (eng / setup.EXE).touch()
+            meta = dict(version="1.2.3", source="local", toolkit=12, archs=[52], lib_dirs=["<cuda>"])
+            stamp = eng / "BUILD.json"
+            stamp.write_text(json.dumps({**meta, "geometry": "flash_next"}))
+            self.assertIsNone(setup.maxwell_build(qwen4=True))
+            stamp.write_text(json.dumps({**meta, "geometry": "q4_lite"}))
+            self.assertEqual(setup.maxwell_build(qwen4=True)[0], eng)
+            with mock.patch.object(setup, "ok") as ok, mock.patch.object(setup, "warn") as warn:
+                setup.qwen4_pick_engine(None, gpu, False, "cuda")
+                self.assertIn("sm_52", ok.call_args.args[0])
+                warn.assert_not_called()
+            setup.SHAPE_ENGINE["shape"] = setup.qwen4_family.SHAPE
+            cfg = {"arch": setup.qwen4_family.ARCH, "exe": setup.engine_exe(eng)}
+            self.assertEqual(cfg["exe"], str(eng / setup.EXE))
+            self.assertIs(setup.ensure_engine_for([gpu], None, cfg, True), cfg)
+            with mock.patch.object(setup, "CONTROL", True):
+                self.assertEqual(setup.engine_exe(eng), "component:strata-q4-lite")
+
     def test_maxwell_note_is_a_warning_with_the_recipe(self):
         m6000 = card(0, "Quadro M6000", 24.0, "52")
         note = setup.maxwell_note([m6000, {**m6000, "index": 1}])
@@ -121,6 +172,7 @@ class OptIn(unittest.TestCase):
         self.assertEqual(setup.named_gpus(None, "all"), [])
         self.assertEqual(setup.named_gpus(None, "x"), [])
 
+    @mock.patch.object(setup, "maxwell_build", lambda: None)  # Pascal opt-in alone cannot enable Maxwell
     def test_the_gate_follows_the_opt_in(self):
         with mock.patch.object(setup, "OLD_GPUS", None):
             self.assertIsNotNone(setup.gpu_problem(V100))
@@ -221,6 +273,19 @@ class Install(unittest.TestCase):
         self.assertEqual(cfg["exe"], "<T>/engine-cuda12/<EXE>")
         self.assertIn("sm_70 is older than CUDA 13 supports", out)
         self.assertIn("experimental", out)
+
+    def test_m40_uses_the_manual_build_without_downloading_an_engine(self):
+        m40 = card(0, "Tesla M40", 22.5, "52", "572.83")
+        def local():
+            return setup.ROOT / "build-maxwell-native", dict(source="local", version="0.1.82", lib_dirs=["<cuda>"])
+        with mock.patch.object(setup, "maxwell_build", local):
+            code, out, cfg, calls, libs = self.run_setup(95.0, [m40], argv_for("qwen", "IQ3_XXS"))
+        self.assertEqual(code, 0, out[-3000:])
+        self.assertEqual((calls, libs), ([], []))
+        self.assertEqual(cfg["cuda"], 12)
+        self.assertEqual(cfg["exe"], "<T>/build-maxwell-native/<EXE>")
+        self.assertEqual(cfg["lib_dirs"], ["<cuda>"])
+        self.assertFalse(cfg.get("vision"))
 
     def test_a_maxwell_pc_is_warned_with_the_recipe_and_gets_no_engine(self):
         """#3218: no ready-made engine holds sm_52 code, so none is installed; the way forward is printed, with or

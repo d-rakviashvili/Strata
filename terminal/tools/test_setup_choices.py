@@ -335,6 +335,7 @@ class ExperimentalSm60(unittest.TestCase):
     def card(self, arch):
         return {"arch": arch, "vram_gb": 11.0, "index": 0, "name": "card"}
 
+    @mock.patch.object(setup, "maxwell_build", new=lambda: None)
     def test_the_gate(self):
         with mock.patch.dict(os.environ, {"STRATA_EXPERIMENTAL_SM60": ""}):
             for arch in ("60", "61", "70"):

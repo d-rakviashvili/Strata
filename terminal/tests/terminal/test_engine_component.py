@@ -71,6 +71,64 @@ def rewrite(folder: Path, **changes):
     path.write_text(json.dumps(data), encoding="utf-8")
 
 
+class CheckoutMaxwell(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        base = Path(tmp.name)
+        self.root = base / "components"
+        self.build = make_package(base, platform="windows-x86_64", entry="strata.exe", archs=["sm_52"])
+        rewrite(self.build, schema_version=2, build_id="local-sm52-test", local=True)
+        for patch in (mock.patch.object(ec, "_CHECKOUT_M40", self.build),
+                      mock.patch.object(ec, "components_dir", return_value=self.root),
+                      mock.patch.object(ec, "host_platform", return_value="windows-x86_64"),
+                      mock.patch.object(ec, "detect_backend", return_value=("cuda", "test")),
+                      mock.patch.object(ec, "cuda_archs_present", return_value=["sm_52"]),
+                      mock.patch.object(ec, "nvidia_driver_version", return_value="572.83"),
+                      mock.patch.dict(os.environ, {ec._CHECKOUT_ENV: "1", ec.ENV_DIR: "", ec.ENV_REQUIRE_SIGNED: ""})):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def test_status_and_server_resolve_the_same_executable_in_place(self):
+        exe = str(self.build / "strata.exe")
+        self.assertEqual(ec.status(full=True)["engine"]["exe"], exe)
+        self.assertEqual(ec.expand("component:strata-engine", {"gpu": 0}), exe)
+        self.assertFalse(self.root.exists())
+
+    def test_keeps_explicit_paths_and_other_hardware_separate(self):
+        self.assertEqual(ec.expand("other.exe"), "other.exe")
+        with self.assertRaises(ec.EngineMissing):
+            ec.resolve(self.root / "other", backend="cuda")
+        with mock.patch.object(ec, "cuda_archs_present", return_value=["sm_86"]):
+            self.assertFalse(ec.status()["usable"])
+        with mock.patch.dict(os.environ, {ec._CHECKOUT_ENV: ""}):
+            self.assertFalse(ec.status()["usable"])
+
+    def test_qwen4_uses_its_own_geometry_without_the_feed(self):
+        from strata_control import qwen4_fit, shape_engine
+        q4 = make_package(self.root.parent / "q4", platform="windows-x86_64", entry="strata.exe", archs=["sm_52"])
+        rewrite(q4, schema_version=2, build_id="local-sm52-q4", local=True, shape="q4_lite", id="strata-q4-lite")
+        with mock.patch.object(ec, "_CHECKOUT_M40_Q4", q4):
+            self.assertTrue(qwen4_fit.engine_pick("cuda", "52")["supported"])
+            self.assertEqual(qwen4_fit.cuda_toolkit(52), 12)
+            self.assertIn("q4_lite", shape_engine.installed_shapes())
+            self.assertEqual(shape_engine.ensure("q4_lite", "", emit=lambda _: None), q4 / "strata.exe")
+            self.assertEqual(ec.expand("component:strata-q4-lite"), str(q4 / "strata.exe"))
+            self.assertEqual(ec.expand("component:strata-engine"), str(self.build / "strata.exe"))
+            (q4 / "strata.exe").write_bytes(b"changed")
+            self.assertIsNone(shape_engine.ensure("q4_lite", "", emit=lambda _: None))
+        with mock.patch.object(ec, "_CHECKOUT_M40_Q4", self.build):
+            with self.assertRaises(ec.EngineMissing):
+                ec.expand("component:strata-q4-lite")
+
+    def test_integrity_checks_still_apply(self):
+        with mock.patch.dict(os.environ, {ec.ENV_REQUIRE_SIGNED: "1"}), self.assertRaises(ec.EngineIntegrityError):
+            ec.resolve()
+        (self.build / "strata.exe").write_bytes(b"changed")
+        with self.assertRaises(ec.EngineIntegrityError):
+            ec.expand("component:strata-engine")
+
+
 class NoNetwork:
     """Any attempt to reach the network or start an installer fails the test that is running."""
 

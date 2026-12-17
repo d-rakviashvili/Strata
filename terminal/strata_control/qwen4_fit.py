@@ -653,7 +653,7 @@ ENGINE_PICK = (
 NOT_OFFERED_GFX = ("gfx1103", "gfx1150", "gfx1152")
 
 
-def engine_pick(backend: str | None, arch=None) -> dict:
+def engine_pick(backend: str | None, arch=None, *, local_maxwell: bool | None = None) -> dict:
     """The engine row of a card: `backend` ("cuda" / "hip" / "metal" / "sycl"), `arch` the NVIDIA compute capability (number) or the AMD gcnArchName ("gfx1100:sramecc-:xnack-").  Returns the row
     plus "supported" (True when the model is offered on it) and "words"; an unknown card is {"key": "", "supported": False}."""
     be = str(backend or "").lower()
@@ -675,6 +675,17 @@ def engine_pick(backend: str | None, arch=None) -> dict:
         cc = int(arch)
     except (TypeError, ValueError):
         cc = None
+    if cc == 52 and be == "cuda":
+        if local_maxwell is None:
+            from strata_control import engine_component as ec, shape_engine
+            folder = ec.checkout_maxwell_folder(shape_engine.root("q4_lite"), "strata-q4-lite")
+            local_maxwell = bool(folder and (folder / ec.MANIFEST).is_file() and (folder / "strata.exe").is_file())
+        if local_maxwell:
+            return {"key": "maxwell", "label": "Tesla M40 (Maxwell)", "backend": "cuda", "arch": (52,), "cuda": 12,
+                    "level": "experimental", "supported": True,
+                    "words": "Maxwell (sm_52): experimental local Qwen4 engine built with CUDA 12, text only"}
+        return {"key": "", "backend": "cuda", "level": "unsupported", "supported": False,
+                "words": "sm_52 needs a local Qwen4 engine. Run build-m40.bat in the Windows source checkout"}
     if cc is not None:
         for r in ENGINE_PICK:
             if r["backend"] == "cuda" and cc in r["arch"]:

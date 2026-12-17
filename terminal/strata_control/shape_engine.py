@@ -200,7 +200,14 @@ def root(shape: str, components: Path | None = None) -> Path:
 
 def installed(shape: str, components: Path | None = None) -> list[ec.EngineComponent]:
     """The engine packages of `shape` that can be read (nothing is hashed), oldest first."""
-    found, _ = ec.scan(root(shape, components), component_id(shape))
+    base, name = root(shape, components), component_id(shape)
+    found, _ = ec.scan(base, name)
+    folder = ec.checkout_maxwell_folder(base, name)
+    if folder:
+        try:
+            found.append(ec.read_maxwell(folder, name))
+        except ec.ComponentProblem:
+            pass
     return sorted(found, key=lambda item: (ec._version_key(item.version), item.root.name))
 
 
@@ -209,7 +216,9 @@ def installed_shapes(components: Path | None = None) -> list[str]:
     try:
         names = sorted(d.name for d in shapes_dir(components).iterdir() if d.is_dir() and valid(d.name))
     except OSError:
-        return []
+        names = []
+    if ec.checkout_maxwell_enabled() and "q4_lite" not in names:
+        names.append("q4_lite")
     return [name for name in names if installed(name, components)]
 
 
@@ -645,6 +654,15 @@ def ensure(shape: str, source: str, *, components: Path | None = None, hardware:
     without one the feed is always read.  ``progress(percent)``: the download of the package, for a screen with a bar (0.2.25: the launch's bar stayed at 0% for the whole download)."""
     from strata_control import acquisition, feed as feedmod, signing, updater
     components = Path(components) if components else ec.components_dir()
+    if ec.checkout_maxwell_folder(root(shape, components), component_id(shape)):
+        # There is no released CUDA package for sm_52. Check the local engine before any model download.
+        try:
+            found = find(shape, components, full=True, title=title)
+        except ec.EngineMissing as exc:
+            emit(f"{exc}. Run build-m40.bat to build the Maxwell engine for {shape}.")
+            return None
+        emit(f"Using the local Maxwell engine: {found.exe}")
+        return found.exe
     hw = hardware or updater.detect_hardware()
     have = newest_version(shape, components)
     name = shown(shape, title)

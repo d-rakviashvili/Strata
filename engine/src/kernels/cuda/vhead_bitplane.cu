@@ -484,7 +484,19 @@ __global__ void vhead_prep_kernel(const Q81Block* __restrict__ xq, int n_in, int
         }
         x_sum[(size_t) t * nb32 + b] = (float) s * dx;
         const int grp = b / bpg;
-        atomicAdd(&s_grp[grp], (double) dx * (double) dx * (double) q_sq);
+        const double term = (double) dx * (double) dx * (double) q_sq;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 600
+        // Maxwell lacks atomicAdd(double*). Compare the bits so even a NaN terminates the retry loop.
+        auto* bits = reinterpret_cast<unsigned long long*>(&s_grp[grp]);
+        unsigned long long prev = atomicCAS(bits, 0ULL, 0ULL);
+        unsigned long long expected;
+        do {
+            expected = prev;
+            prev = atomicCAS(bits, expected, __double_as_longlong(__longlong_as_double(expected) + term));
+        } while (prev != expected);
+#else
+        atomicAdd(&s_grp[grp], term);
+#endif
     }
     __syncthreads();
     if (tid == 0) {

@@ -306,9 +306,11 @@ DeviceInfo device_info(int ordinal) {
     d.arch = base_arch(p.gcnArchName);
     if (const std::string why = arch_problem(p, ordinal); !why.empty()) throw CudaError(why, -1);
 #else
-    // #236: the experimental build (-DSTRATA_EXPERIMENTAL_SM60=ON: Pascal sm_60, Volta sm_70) runs on the cards it
-    // was built for - refusing them below 7.5 there made the flag useless; the release engine keeps 7.5
-#if defined(STRATA_EXPERIMENTAL_SM60)
+    // A CUDA 12 package for Pascal / Volta does not include the Maxwell image.
+#if defined(STRATA_EXPERIMENTAL_SM52)
+    constexpr int kMinCc = 52;
+    const char* const kNeed = "5.2 or newer (experimental Maxwell build)";
+#elif defined(STRATA_EXPERIMENTAL_SM60)
     constexpr int kMinCc = 60;
     const char* const kNeed = "6.0 or newer (this is the experimental Pascal / Volta build)";
 #else

@@ -2206,6 +2206,24 @@ def maxwell_card(arch) -> bool:
     return 50 <= int(arch) < 60
 
 
+def maxwell_build(*, qwen4=False):
+    """The Windows source build made by build-m40.bat, separate from both release engines."""
+    if not WIN or (CONTROL and not engine_component.checkout_maxwell_enabled()):
+        return None
+    eng = strata_folder() / ("build-maxwell-q4" if qwen4 else "build-maxwell-native")
+    if not (eng / EXE).is_file():
+        return None
+    try:
+        meta = json.loads((eng / "BUILD.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if (isinstance(meta, dict) and meta.get("source") == "local" and meta.get("toolkit") == 12
+            and meta.get("geometry", "flash_next") == ("q4_lite" if qwen4 else "flash_next")
+            and meta.get("archs") == [52] and meta.get("version") == source_version() and meta.get("lib_dirs")):
+        return eng, meta
+    return None
+
+
 def maxwell_note(found) -> str:
     """#3218: what to tell a PC whose only NVIDIA cards are Maxwell: setup cannot install an engine for it, and a
     source build exists.  Empty when there is no Maxwell card.  A warning with the way forward, never a switch: setup
@@ -2214,11 +2232,10 @@ def maxwell_note(found) -> str:
     if not cards:
         return ""
     names = ", ".join(f"GPU {g['index']} ({g['name']})" for g in cards)
-    return (f"{names}: Maxwell (compute capability {cc(cards[0])}). No ready-made Strata engine holds code for it, so "
-            "setup cannot install one. One reporter built the engine from source for two Quadro M6000 with a CUDA 12.x "
-            "toolkit (cmake -B build -G Ninja -DSTRATA_EXPERIMENTAL_SM60=ON -DCMAKE_CUDA_ARCHITECTURES=52) and saw about "
-            "22 tokens a second with a 1-bit Qwen3.8-Flash-Next; nobody has checked the answer text yet. Steps and "
-            "caveats: docs/OLDER_GPUS.md. A card of the RTX 20 series or newer runs the ready-made engine")
+    return (f"{names}: Maxwell (compute capability {cc(cards[0])}). No ready-made Strata engine holds code for it. "
+            "For sm_52 on Windows, run build-m40.bat from the source checkout first. "
+            "For a standalone CUDA 12.x build use cmake -S engine -B build -G Ninja -DSTRATA_ENABLE_CUDA=ON "
+            "-DSTRATA_EXPERIMENTAL_SM60=ON -DCMAKE_CUDA_ARCHITECTURES=52 (docs/OLDER_GPUS.md).")
 
 
 LING_OLD_GPUS = "Ling-3.2-Air runs on them through its CUDA 12 package"
@@ -2344,7 +2361,8 @@ def config_toolkit(cfg: dict) -> int:
 
 def gpu_problem(g, together=False):
     """Why Strata cannot use this card, in plain words (None: it can)."""
-    if int(g["arch"]) < 75 and not (sm60_card(g["arch"]) and experimental_sm60()):
+    local_maxwell = int(g["arch"]) == 52 and maxwell_build() is not None
+    if int(g["arch"]) < 75 and not local_maxwell and not (sm60_card(g["arch"]) and experimental_sm60()):
         return (f"not supported - older than the RTX 20 series (compute capability {cc(g)}; Strata needs 7.5 or "
                 "newer" + ("; experimental: choose it with --gpu " + str(g["index"]) + " (the CUDA 12 engine, "
                           "docs/OLDER_GPUS.md)" if sm60_card(g["arch"]) else
@@ -7430,7 +7448,8 @@ def local_build_archs(archs, found) -> list:
     layer-split run on both cards then launched kernels the sm_75 build holds only a trap for: "unspecified launch failure" on every long prompt.
     One more architecture is a few more minutes of compile, once; a card Strata cannot use (older than sm_75) is left out."""
     try:
-        present = {int(g["arch"]) for g in found or [] if gpu_problem(g) is None}
+        # A separate Maxwell build must not add sm_52 to another card's CUDA 13 build.
+        present = {int(g["arch"]) for g in found or [] if not maxwell_card(g["arch"]) and gpu_problem(g) is None}
     except (KeyError, TypeError, ValueError):
         present = set()
     return sorted({int(x) for x in archs} | present)
@@ -8304,6 +8323,8 @@ SHAPE_ENGINE: dict = {}       # the model-shape engine the chosen model runs on:
 def engine_exe(eng: Path) -> str:
     """The `exe` of a run config: the engine component in the app, else the engine binary's path. A model of its own shape names that shape's engine
     (unless locally compiled via `--build`, in which case its local binary path is written)."""
+    if not CONTROL and SHAPE_ENGINE.get("shape") == qwen4_family.SHAPE and eng == strata_folder() / "build-maxwell-q4":
+        return str(eng / EXE)
     if SHAPE_ENGINE.get("local_exe"):
         return str(SHAPE_ENGINE["local_exe"])
     if SHAPE_ENGINE.get("shape"):
@@ -9916,6 +9937,12 @@ def ensure_engine_for(cards, cfg_path: Path, cfg: dict, yes: bool) -> dict:
     CUDA 13 engine moves the model to the experimental CUDA 12 engine (CUDA 13 has no code for it)."""
     if engine_component.is_reference(cfg.get("exe")):
         return cfg                                    # the server checks the installed component, not ROOT/engine
+    if cards and any(int(g["arch"]) == 52 for g in cards):
+        local = maxwell_build(qwen4=True) if cfg.get("arch") == qwen4_family.ARCH else maxwell_build()
+        if local and all(int(g["arch"]) == 52 for g in cards) and Path(cfg.get("exe", "")) == local[0] / EXE:
+            return cfg  # engine-cuda12/ describes a different binary.
+        fail("this configuration does not select the matching local Maxwell engine for sm_52 cards only",
+             "run build-m40.bat, then START-HERE.bat --setup --gpu N --vision no with the M40's GPU number")
     tk = config_toolkit(cfg)
     if tk == 13 and any(int(g["arch"]) < CUDA13_MIN_ARCH for g in cards):
         return use_cuda12(cards, cfg_path, cfg, yes)
@@ -10395,6 +10422,21 @@ def shape_engine_step(a, gpu, vision, *, hip: bool = False, cuda_tk=None):
     separate component next to the Strata engine (shape_engine_fetch); with `--build` outside CONTROL mode, compiles `strata-hy4` / `strata-inkling` locally (#6588)."""
     shape = SHAPE_ENGINE["shape"]
     llama = llama_cpp_if_here()
+    if shape == qwen4_family.SHAPE and not hip and 52 in arch_numbers((gpu or {}).get("archs", (gpu or {}).get("arch"))):
+        local = maxwell_build(qwen4=True)
+        if not local or cuda_tk != 12 or arch_numbers(gpu.get("archs", gpu.get("arch"))) != [52]:
+            fail("Qwen4 needs its local CUDA 12 engine for sm_52 cards only",
+                 "run build-m40.bat, then choose the M40 and turn pictures off")
+        if not CONTROL:
+            eng, meta = local
+            try:
+                found = engine_component.read_maxwell(eng, qwen4_family.COMPONENT)
+                engine_component.verify_signature(found)
+                engine_component.verify(found, full=True)
+            except engine_component.ComponentProblem as exc:
+                fail(f"cannot verify the local Maxwell Qwen4 engine: {exc}", "run build-m40.bat again")
+            ok(f"Using the local Maxwell Qwen4 engine: {found.exe}")
+            return llama, eng, meta, meta["lib_dirs"], gpu, "none"
     if getattr(a, "build", False) and not CONTROL:
         from strata_control import shape_engine
         if shape in (shape_engine.HY4_SHAPE, shape_engine.INKLING_SHAPE, shape_engine.LING32_SHAPE):
@@ -10425,6 +10467,17 @@ def engine_step(a, gpu, hip, amd, cuda_tk, vision):
     if CONTROL:
         return control_engine_step(gpu, vision)
     llama = llama_override()
+    archs = [] if hip else arch_numbers(gpu.get("archs", gpu.get("arch")))
+    if 52 in archs:
+        local = maxwell_build()
+        if not local or cuda_tk != 12 or archs != [52]:
+            fail("the local Maxwell engine needs CUDA 12 and sm_52 cards only",
+                 "run build-m40.bat, then select the M40 with --gpu and --cuda 12")
+        eng, meta = local
+        if vision != "none":
+            warn("the local Maxwell build has no image encoder. Images are off")
+        ok(f"Using the local Maxwell engine in {eng}")
+        return llama, eng, meta, meta["lib_dirs"], gpu, "none"
     ok(f"llama.cpp {LLAMA_CPP_COMMIT[:7]} (gguf-py, ggml, mtmd)")
     if hip and WIN:                                    # AMD on Windows: the ready-made HIP engine (no compiler)
         eng = None if a.build else get_prebuilt_hip(a.prebuilt, gpu)
@@ -13244,7 +13297,13 @@ def qwen4_pick_engine(a, gpu, hip, backend: str) -> None:
     sentence; any card with an engine build that is not yet tested is a warning, never a refusal."""
     eff_backend = "sycl" if getattr(a, "backend", None) == "sycl" else backend
     arch = (gpu or {}).get("arch")
-    pick = qwen4_fit.engine_pick(eff_backend, arch)
+    if eff_backend == "cuda" and str(arch) == "52":
+        pick = qwen4_fit.engine_pick(eff_backend, arch, local_maxwell=maxwell_build(qwen4=True) is not None)
+        if pick["supported"]:
+            ok(pick["words"])
+            return
+    else:
+        pick = qwen4_fit.engine_pick(eff_backend, arch)
     if eff_backend == "hip" and str(arch or "").split(":")[0].lower() in qwen4_fit.NOT_OFFERED_GFX:
         fail(pick["words"], "choose another model, or use a PC with an NVIDIA card, Intel Arc card, Strix Halo or a discrete Radeon card (RX 6000, 7000 or 9000 series)")
     if pick["level"] != "tested":
@@ -14025,6 +14084,9 @@ def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
         gpu = first[4]
     vram_gib, ram_gib, unified = hy4_pc(gpu, ram)
     vision = qwen4_vision_wanted(a)
+    if vision and backend == "cuda" and str((gpu or {}).get("arch")) == "52":
+        warn("the local Maxwell Qwen4 build has no image encoder. Pictures are off")
+        vision = False
     mtp_mode = qwen4_mtp_mode(a)
     effort = qwen4_effort(a)
     ple_asked = qwen4_ple_choice(a)
@@ -16311,7 +16373,7 @@ def main() -> int:
             fail(f"the NVIDIA driver is too old ({gpu['driver']}; {min_driver} or newer is needed)"
                  + ("" if cuda_tk == 12 else f" (the CUDA 12 engine package needs {cuda12_min_driver()[1]} or newer, {cuda12_min_driver()[2]})"),
                  "update it with the NVIDIA App or from https://www.nvidia.com/drivers, restart, and run this again")
-        if cuda_tk == 12:
+        if cuda_tk == 12 and 52 not in arch_numbers(gpu["archs"]):
             cuda12_min_driver(feed=True)                   # the CUDA 12 package's driver floor: the installed package, else the signed feed (#4247)
             if note := cuda12_driver_warning(driver_major(gpu)):
                 warn(note)

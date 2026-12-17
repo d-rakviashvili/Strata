@@ -25,7 +25,7 @@ macro(strata_cuda_toolchain)
   # `enable_language(CUDA)` gives the .cu compile rules but NOT the imported targets, so `CUDA::cudart` has to
   # be brought in explicitly for the host-side tests that call cudaMalloc themselves.
   find_package(CUDAToolkit REQUIRED)
-  option(STRATA_EXPERIMENTAL_SM60 "community build for GPUs below compute capability 7.5: Pascal sm_60, Volta sm_70 (#236)" OFF)
+  option(STRATA_EXPERIMENTAL_SM60 "community build for Maxwell sm_52, Pascal sm_60/61 or Volta sm_70" OFF)
   option(STRATA_BW_Q4_BUILD "opt-in Blackwell sm_120a-real build additions for STRATA_BW_Q4=1 (default OFF)" OFF)
   if(_strata_cuda_arch_defaulted)
     # a recommendation, not a refusal: the release engine is built for 75;86;89;120, a hand build names its card
@@ -54,7 +54,7 @@ macro(strata_cuda_toolchain)
     if(_base LESS 75 AND NOT STRATA_EXPERIMENTAL_SM60)
       message(FATAL_ERROR
         "Strata needs an NVIDIA GPU of compute capability 7.5 or newer (RTX 20 / 30 / 40 / 50 series), but "
-        "CMAKE_CUDA_ARCHITECTURES is '${CMAKE_CUDA_ARCHITECTURES}'.  (A Pascal sm_60 or Volta sm_70 build is "
+        "CMAKE_CUDA_ARCHITECTURES is '${CMAKE_CUDA_ARCHITECTURES}'.  (A Maxwell sm_52, Pascal sm_60 or Volta sm_70 build is "
         "-DSTRATA_EXPERIMENTAL_SM60=ON; upstream does not support it.)")
     endif()
     if(_base LESS 52)
@@ -64,6 +64,11 @@ macro(strata_cuda_toolchain)
     # Maxwell (sm_52, #3218): one reporter built and ran this on two Quadro M6000 (CUDA 12.x, Qwen3.8-Flash-Next
     # IQ1, about 22 t/s).  It has no native half-precision arithmetic, so it is slower per byte than Pascal; only
     # this opt-in build gets the floor.  Warn, do not refuse.
+    if(_base EQUAL 52)
+      # Only lower the runtime floor for binaries that actually target sm_52.
+      # The packaged experimental CUDA 12 engine still starts at sm_60.
+      add_compile_definitions(STRATA_EXPERIMENTAL_SM52=1)
+    endif()
     if(_base LESS 60)
       message(WARNING "Building for sm_${_base} (Maxwell): community-tested on one reporter's Quadro M6000 only, "
                       "no native half-precision arithmetic, CUDA 12.x toolkit required (docs/OLDER_GPUS.md).")

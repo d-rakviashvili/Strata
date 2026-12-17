@@ -21,7 +21,7 @@ unchanged. Numbers are the reporters' own, on one machine each, unless the text 
 
 | Cards | Compute capability | How it runs | What is different on it |
 | --- | --- | --- | --- |
-| Quadro M6000, GTX 900 series (Maxwell) | 5.2 | a source build with CUDA 12.x | Opt-in, one reporter, [below](#maxwell-sm_52). No native half-precision arithmetic. Not in the ready-made CUDA 12 engine |
+| Tesla M40, Quadro M6000, GTX 900 series (Maxwell) | 5.2 | a source build with CUDA 12.x | Opt-in, one reporter, [below](#maxwell-sm_52). No native half-precision arithmetic. Not in the ready-made CUDA 12 engine |
 | Tesla P100 | 6.0 | the CUDA 12 engine | `__dp4a` emulated (bit-exact); BF16 projections through fp32; seven scheduling switches on by default ([below](#tesla-p100-sm_60)); opt-in `STRATA_Q8_SM60=1` ([below](#pascal-gp100-a-q8_0-decode-kernel-opt-in)) |
 | Tesla P40 / P4, GTX 10 series | 6.1 | the CUDA 12 engine | BF16 projections through fp32 (cuBLAS has no BF16 GEMM there); dense weights dequantized by a wide kernel; expert mode 8 and its own interleaved-matvec table; opt-in `STRATA_DENSE_F32=1` ([below](#tesla-p40-sm_61-what-was-measured-and-changed)) |
 | Tesla V100, Titan V | 7.0 | the CUDA 12 engine | BF16 projections on the FP16 tensor cores; prompt attention on `mma.m8n8k4`; a leaner attention kernel. See [NVIDIA_V100.md](NVIDIA_V100.md) |
@@ -45,20 +45,48 @@ too and cannot hold any of the model.
 
 ### Maxwell (sm_52)
 
-One reporter ran Strata v0.1.44.1 on two Quadro M6000 24 GB (Ubuntu, driver 580) with Qwen3.8-Flash-Next at IQ1 and saw about
-22 tokens a second. Nobody has checked the answer text on these cards yet, and Maxwell has no native half-precision arithmetic,
-so treat it as a test. The ready-made CUDA 12 engine holds no sm_52 code; build from source with a CUDA 12.x toolkit (CUDA 13
-cannot compile for Maxwell):
+**Tesla M40 on Windows.** From the source checkout, run the following commands in PowerShell.
+The script uses Visual Studio 2022 Community, Ninja and CUDA 12.8. It also works from an x64 Visual Studio
+Developer Command Prompt with CMake and Ninja on PATH.
+
+```powershell
+.\build-m40.bat
+.\START-HERE.bat --check
+```
+
+The script targets compute capability 5.2 with the AVX CPU baseline. It runs the device self-test,
+builds two text engines, checks their versions and geometries and refreshes each SHA-256 manifest.
+
+| Model | Geometry | Local executable |
+| --- | --- | --- |
+| Qwen3.8-Flash-Next and Qwen3.6 | `flash_next` | `build-maxwell-native\strata.exe` |
+| Qwen4-35B-A3B including Compact, Balanced and Ultra | `q4_lite` | `build-maxwell-q4\strata.exe` |
+
+Repeat the build after updating the source. The desktop installer and the ready-made CUDA 12 engine do
+not include Maxwell code. These builds are experimental. They have no image encoder.
+
+Use `START-HERE.bat --setup --vision no` for source setup. On a machine with several GPU generations,
+choose only the M40 with `--gpu N` (its index in `nvidia-smi`). When all detected NVIDIA cards are sm_52,
+the Windows source CLI selects the matching executable in place. To preview a Qwen4 setup without downloading files, run
+
+```powershell
+python terminal\strata.py launch --plan --family qwen4-35b-a3b --model Compact --vision off --no-tui
+```
+
+An explicit `STRATA_COMPONENTS_DIR` disables this automatic selection, and a usable pinned engine takes priority.
+
+For a standalone engine build with CUDA 12.x, the equivalent GPU options are below. CUDA 13 cannot
+compile for Maxwell. The manual CMake commands do not register the executable with Windows source setup.
 
 ```
-cmake -S engine -B build -G Ninja -DSTRATA_EXPERIMENTAL_SM60=ON -DCMAKE_CUDA_ARCHITECTURES=52
-cmake --build build -j
+cmake -S engine -B build -G Ninja -DSTRATA_ENABLE_CUDA=ON -DSTRATA_EXPERIMENTAL_SM60=ON -DCMAKE_CUDA_ARCHITECTURES=52 -DSTRATA_BUILD_TESTS=OFF -DCMAKE_BUILD_TYPE=Release
+cmake --build build --target strata strata-device
 ```
 
-CMake prints a warning for sm_52 and goes on. A release build still needs sm_75 or newer, and without `STRATA_EXPERIMENTAL_SM60=ON`
-the build stops as before. `setup.py` does not install an engine for a Maxwell card, because none of the ready-made engines holds
-code for it. On a PC with only Maxwell cards it lists the card as not supported, prints this recipe as a warning and stops. If you
-try the build, please post a short chat and one code answer from the card.
+CMake prints a warning for sm_52. Only builds that explicitly target it accept the M40 at runtime.
+One reporter ran Strata v0.1.44.1 on two Quadro M6000 24 GB (Ubuntu, driver 580) with Qwen3.8-Flash-Next
+at IQ1 and saw about 22 tokens a second. The answer text was not checked. Maxwell has no native half-precision
+arithmetic. Treat this path as experimental.
 
 ## NVIDIA: the CUDA 12 engine
 

@@ -59,5 +59,9 @@ if __name__ == "__main__":
     code = _preflight(sys.argv[1:])
     if code:
         raise SystemExit(code)
+    if sys.platform == "win32":
+        # The server and setup run as child processes. Only this source CLI opts them into the in-place build.
+        from strata_control import engine_component
+        engine_component.enable_checkout_maxwell()
     from strata_cli.cli import main
     raise SystemExit(main())
